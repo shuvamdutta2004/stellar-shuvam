@@ -15,6 +15,10 @@ This app lets users connect a wallet, file complaints, assign handlers, resolve 
 ### 3. Contract Presence on Stellar Expert
 ![Stellar Expert Contract View](public/wallet.jpeg)
 
+## Wallet and Contract Link
+
+- Stellar Expert (Testnet): https://stellar.expert/explorer/testnet/contract/CCOWUFPBKFQCIYKJ3LAVRQVTH5ZIJH4WLNFA2RPUO7PT6TBKIMHBZ447
+
 ## Highlights
 
 - Wallet connect flow for Stellar users
