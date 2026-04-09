@@ -1,16 +1,74 @@
-# React + Vite
+# Stellar Complaint and Issue Reporting DApp
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+A modern React + Vite frontend for a Soroban smart contract that manages complaint lifecycles on Stellar testnet.
 
-Currently, two official plugins are available:
+This app lets users connect a wallet, file complaints, assign handlers, resolve issues, escalate urgent cases, and query complaint records from on-chain data.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Live UI Preview
 
-## React Compiler
+### 1. Modern Complaint Management Interface
+![UI Preview 1](public/ui%201.jpeg)
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### 2. Alternate Interface Snapshot
+![UI Preview 2](public/ui%202.jpeg)
 
-## Expanding the ESLint configuration
+### 3. Contract Presence on Stellar Expert
+![Stellar Expert Contract View](public/wallet.jpeg)
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+## Highlights
+
+- Wallet connect flow for Stellar users
+- File complaint with metadata (ID, reporter, category, severity)
+- Assign complaint handlers/admins
+- Resolve and escalate complaint actions
+- Query actions: get single complaint, list all, and count records
+- Responsive interface for desktop and mobile
+
+## Tech Stack
+
+- React 19
+- Vite 8
+- Soroban/Stellar client integration
+- Custom CSS UI system
+
+## Project Structure
+
+```
+src/
+	App.jsx
+	App.css
+	main.jsx
+lib/
+	stellar.js
+contract/
+	contracts/hello-world/
+```
+
+## Getting Started
+
+1. Install dependencies
+
+```bash
+npm install
+```
+
+2. Run in development
+
+```bash
+npm run dev
+```
+
+3. Build for production
+
+```bash
+npm run build
+```
+
+## Notes
+
+- This repository targets Stellar testnet.
+- Ensure your wallet extension is connected to the correct network when testing contract interactions.
+
+## Author
+
+Shuvam Dutta
