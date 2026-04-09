@@ -1,481 +1,342 @@
-import React, { useMemo, useState } from "react";
+import React, { useState, useRef, useCallback } from "react";
 import "./App.css";
-import { checkConnection, addProduct, updateStock, updatePrice, discontinueProduct, getProduct, listProducts, getLowStock, getTotalValue } from "../lib/stellar.js";
-
+import { checkConnection, fileComplaint, assignComplaint, resolveComplaint, escalateComplaint, getComplaint, listComplaints, getComplaintCount } from "../lib/stellar";
 
 const initialForm = () => ({
-    id: "prod1",
-    owner: "",
-    name: "Sample Product",
-    sku: "SKU-001",
-    quantity: "10",
-    unitPrice: "1000",
-    category: "general",
-    quantityChange: "5",
-    isAddition: true,
-    newPrice: "1500",
-    lowStockThreshold: "5",
+    id: "case1",
+    reporter: "",
+    subject: "Service Disruption",
+    description: "Detailed description of the complaint or issue.",
+    category: "service",
+    severity: "1",
+    admin: "",
+    assignee: "",
+    handler: "",
+    resolutionNotes: "",
 });
 
-const safeStringify = (value) => {
-    if (typeof value === "string") return value;
-    return JSON.stringify(value, (_key, current) => {
-        if (typeof current === "bigint") return current.toString();
-        return current;
-    }, 2);
-};
-
 const toOutput = (value) => {
-    if (value == null) return "No data found";
     if (typeof value === "string") return value;
-    return safeStringify(value);
+    return JSON.stringify(value, null, 2);
 };
 
-const truncateAddr = (addr) => addr ? addr.slice(0, 8) + "..." + addr.slice(-4) : "";
-
-const parseNumericField = (value, fieldName) => {
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-        throw new Error(`${fieldName} must be a valid non-negative number`);
-    }
-    return parsed;
+const severityLabel = (val) => {
+    const n = Number(val);
+    if (n <= 1) return { cls: "severity-1", text: "Low" };
+    if (n === 2) return { cls: "severity-2", text: "Medium" };
+    if (n === 3) return { cls: "severity-3", text: "High" };
+    if (n === 4) return { cls: "severity-4", text: "Critical" };
+    return { cls: "severity-5", text: "Urgent" };
 };
 
-const stroopsToXlm = (value) => {
-    try {
-        const raw = typeof value === "bigint" ? value : BigInt(value || 0);
-        const sign = raw < 0n ? "-" : "";
-        const absolute = raw < 0n ? -raw : raw;
-        const whole = absolute / 10000000n;
-        const fraction = String(absolute % 10000000n).padStart(7, "0").replace(/0+$/, "");
-        return `${sign}${whole}${fraction ? `.${fraction}` : ""}`;
-    } catch {
-        return String(value);
-    }
-};
-
-const buildWriteSummary = (actionName, txResult) => {
-    const status = txResult?.status || "PENDING";
-    const hash = txResult?.hash || txResult?.id || "N/A";
-    return {
-        type: "write",
-        action: actionName,
-        status,
-        hash,
-        ledger: txResult?.ledger ?? "N/A",
-        result: txResult?.resultMetaXdr ? "Transaction confirmed" : "Submitted",
-    };
-};
-
-const toFriendlyResult = (actionName, result) => {
-    if (actionName === "getTotalValue") {
-        return {
-            totalValueStroops: typeof result === "bigint" ? result.toString() : String(result),
-            totalValueXLM: stroopsToXlm(result),
-        };
-    }
-
-    if (actionName === "listProducts" || actionName === "getLowStock") {
-        const ids = Array.isArray(result) ? result : [];
-        return {
-            count: ids.length,
-            ids,
-        };
-    }
-
-    if (actionName === "getProduct") {
-        if (!result) return "Product not found";
-        return result;
-    }
-
-    return result;
-};
-
-const actionLabels = {
-    connect: "Connect Wallet",
-    addProduct: "Add Product",
-    updateStock: "Update Stock",
-    updatePrice: "Update Price",
-    discontinue: "Discontinue Product",
-    getProduct: "Get Product",
-    listProducts: "List Products",
-    getLowStock: "Low Stock Query",
-    getTotalValue: "Total Value Query",
+const truncateAddress = (addr) => {
+    if (!addr || addr.length < 12) return addr;
+    return addr.slice(0, 8) + "..." + addr.slice(-4);
 };
 
 export default function App() {
     const [form, setForm] = useState(initialForm);
     const [output, setOutput] = useState("Ready.");
-    const [walletState, setWalletState] = useState(null);
+    const [walletState, setWalletState] = useState("Wallet: not connected");
+    const [walletKey, setWalletKey] = useState("");
     const [isBusy, setIsBusy] = useState(false);
-    const [loadingAction, setLoadingAction] = useState(null);
+    const [busyAction, setBusyAction] = useState("");
+    const [countValue, setCountValue] = useState("-");
     const [status, setStatus] = useState("idle");
-    const [activeTab, setActiveTab] = useState("add");
+    const [activeTab, setActiveTab] = useState("file");
     const [confirmAction, setConfirmAction] = useState(null);
-    const [notice, setNotice] = useState({ type: "info", message: "Connect Freighter to begin." });
-    const [history, setHistory] = useState([]);
-
-    const hasWallet = Boolean(walletState);
-
-    const dashboardStats = useMemo(() => {
-        return [
-            { label: "Wallet", value: hasWallet ? "Connected" : "Disconnected" },
-            { label: "Active Product", value: form.id || "-" },
-            { label: "Owner", value: form.owner ? truncateAddr(form.owner) : "-" },
-            { label: "Low Stock Alert", value: form.lowStockThreshold || "0" },
-        ];
-    }, [hasWallet, form.id, form.owner, form.lowStockThreshold]);
+    const confirmTimer = useRef(null);
 
     const setField = (event) => {
-        const { name, value, type, checked } = event.target;
-        setForm((prev) => ({ ...prev, [name]: type === "checkbox" ? checked : value }));
+        const { name, value } = event.target;
+        setForm((prev) => ({ ...prev, [name]: value }));
     };
 
-    const pushHistory = (entry) => {
-        setHistory((prev) => [entry, ...prev].slice(0, 7));
-    };
-
-    const runAction = async (actionName, action) => {
+    const runAction = async (action, actionName) => {
         setIsBusy(true);
-        setLoadingAction(actionName);
-        setStatus("idle");
+        setBusyAction(actionName || "");
         try {
-            const rawResult = await action();
-            const friendlyResult = toFriendlyResult(actionName, rawResult);
-            setOutput(toOutput(friendlyResult));
+            const result = await action();
+            setOutput(toOutput(result ?? "No data found"));
             setStatus("success");
-            setNotice({ type: "success", message: `${actionLabels[actionName] || actionName} completed successfully.` });
-            pushHistory({
-                action: actionLabels[actionName] || actionName,
-                state: "success",
-                time: new Date().toLocaleTimeString(),
-            });
         } catch (error) {
             setOutput(error?.message || String(error));
             setStatus("error");
-            setNotice({ type: "error", message: error?.message || "Action failed" });
-            pushHistory({
-                action: actionLabels[actionName] || actionName,
-                state: "error",
-                time: new Date().toLocaleTimeString(),
-            });
         } finally {
             setIsBusy(false);
-            setLoadingAction(null);
+            setBusyAction("");
         }
     };
 
-    const handleDestructive = (actionName, fn) => {
-        if (confirmAction === actionName) {
-            setConfirmAction(null);
-            fn();
-        } else {
-            setConfirmAction(actionName);
-            setTimeout(() => setConfirmAction(null), 3000);
-        }
-    };
-
-    const onConnect = () => runAction("connect", async () => {
+    const onConnect = () => runAction(async () => {
         const user = await checkConnection();
+        const next = user ? `Wallet: ${user.publicKey}` : "Wallet: not connected";
+        setWalletState(next);
         if (user) {
-            setWalletState(user.publicKey);
-            setForm((prev) => ({ ...prev, owner: user.publicKey }));
-            setNotice({ type: "success", message: "Wallet connected. Owner has been auto-filled." });
-        } else {
-            setWalletState(null);
-            setNotice({ type: "error", message: "Wallet not connected. Open Freighter and try again." });
+            setWalletKey(user.publicKey);
+            setForm(prev => ({ ...prev, reporter: user.publicKey, admin: user.publicKey, handler: user.publicKey }));
         }
-        return user ? `Connected: ${user.publicKey}` : "Wallet: not connected";
-    });
+        return next;
+    }, "connect");
 
-    const validateCommon = () => {
-        if (!form.id.trim()) throw new Error("Product ID is required");
-        if (!form.owner.trim()) throw new Error("Owner address is required");
-        if (!form.owner.trim().startsWith("G")) {
-            throw new Error("Owner address should start with G");
+    const onFile = () => runAction(async () => fileComplaint({
+        id: form.id.trim(),
+        reporter: form.reporter.trim(),
+        subject: form.subject.trim(),
+        description: form.description.trim(),
+        category: form.category.trim(),
+        severity: form.severity.trim(),
+    }), "file");
+
+    const onAssign = () => runAction(async () => assignComplaint({
+        id: form.id.trim(),
+        admin: form.admin.trim(),
+        assignee: form.assignee.trim(),
+    }), "assign");
+
+    const onResolve = () => runAction(async () => resolveComplaint({
+        id: form.id.trim(),
+        handler: form.handler.trim(),
+        resolutionNotes: form.resolutionNotes.trim(),
+    }), "resolve");
+
+    const handleEscalate = useCallback(() => {
+        if (confirmAction === "escalate") {
+            clearTimeout(confirmTimer.current);
+            setConfirmAction(null);
+            runAction(async () => escalateComplaint({
+                id: form.id.trim(),
+                reporter: form.reporter.trim(),
+            }), "escalate");
+        } else {
+            setConfirmAction("escalate");
+            confirmTimer.current = setTimeout(() => setConfirmAction(null), 3000);
         }
+    }, [confirmAction, form.id, form.reporter]);
+
+    const onGet = () => runAction(async () => getComplaint(form.id.trim()), "get");
+
+    const onList = () => runAction(async () => listComplaints(), "list");
+
+    const onCount = () => runAction(async () => {
+        const value = await getComplaintCount();
+        setCountValue(String(value));
+        return { count: value };
+    }, "count");
+
+    const sev = severityLabel(form.severity);
+    const isConnected = walletKey.length > 0;
+
+    const btnLoadingText = (actionName, label) => {
+        if (isBusy && busyAction === actionName) return "Processing...";
+        return label;
     };
 
-    const onAddProduct = () => runAction("addProduct", async () => {
-        validateCommon();
-        if (!form.name.trim()) throw new Error("Product name is required");
-        parseNumericField(form.quantity, "Quantity");
-        parseNumericField(form.unitPrice, "Unit price");
+    const btnCls = (actionName, base) => {
+        let cls = base;
+        if (isBusy && busyAction === actionName) cls += " btn-loading";
+        return cls;
+    };
 
-        const result = await addProduct({
-            id: form.id.trim(),
-            owner: form.owner.trim(),
-            name: form.name.trim(),
-            sku: form.sku.trim(),
-            quantity: form.quantity.trim(),
-            unitPrice: form.unitPrice.trim(),
-            category: form.category.trim() || "general",
-        });
-
-        return buildWriteSummary("addProduct", result);
-    });
-
-    const onUpdateStock = () => runAction("updateStock", async () => {
-        validateCommon();
-        const qty = parseNumericField(form.quantityChange, "Quantity change");
-        if (qty <= 0) throw new Error("Quantity change must be greater than zero");
-
-        const result = await updateStock({
-            id: form.id.trim(),
-            owner: form.owner.trim(),
-            quantityChange: form.quantityChange.trim(),
-            isAddition: form.isAddition,
-        });
-
-        return buildWriteSummary("updateStock", result);
-    });
-
-    const onUpdatePrice = () => runAction("updatePrice", async () => {
-        validateCommon();
-        parseNumericField(form.newPrice, "New price");
-
-        const result = await updatePrice({
-            id: form.id.trim(),
-            owner: form.owner.trim(),
-            newPrice: form.newPrice.trim(),
-        });
-
-        return buildWriteSummary("updatePrice", result);
-    });
-
-    const onDiscontinue = () => runAction("discontinue", async () => {
-        validateCommon();
-        const result = await discontinueProduct({
-            id: form.id.trim(),
-            owner: form.owner.trim(),
-        });
-
-        return buildWriteSummary("discontinue", result);
-    });
-
-    const onGetProduct = () => runAction("getProduct", async () => getProduct(form.id.trim()));
-    const onListProducts = () => runAction("listProducts", async () => listProducts());
-    const onGetLowStock = () => runAction("getLowStock", async () => {
-        parseNumericField(form.lowStockThreshold, "Low stock threshold");
-        return getLowStock(form.lowStockThreshold.trim());
-    });
-    const onGetTotalValue = () => runAction("getTotalValue", async () => getTotalValue());
-
-    const btnClass = (actionName, base) =>
-        `${base}${loadingAction === actionName ? " btn-loading" : ""}`;
-
-    const tabs = [
-        { key: "add", label: "Add Product" },
-        { key: "stock", label: "Stock & Price" },
-        { key: "queries", label: "Queries" },
-    ];
+    const outputClass = () => {
+        if (status === "success") return "output-success";
+        if (status === "error") return "output-error";
+        return "output-idle";
+    };
 
     return (
         <main className="app">
-            <header className="top-shell">
-                <section className="hero">
-                    <p className="kicker">Soroban Inventory Console</p>
-                    <h1>Smart Contract Operations</h1>
-                    <p className="subtitle">
-                        Production-style interface for your contract: create products, update stock and price,
-                        track low inventory, and monitor total value.
-                    </p>
-                </section>
+            {/* Alert Banner / Hero */}
+            <div className="alert-banner">
+                <p className="kicker">Stellar Soroban Project 5</p>
+                <h1>Complaint / Issue Reporting</h1>
+                <p className="subtitle">
+                    File complaints, assign handlers, escalate issues, and track resolutions on the Stellar blockchain.
+                </p>
+            </div>
 
-                <div className="wallet-panel">
-                    <div className="wallet-head">
-                        <span className={`status-dot ${walletState ? "connected" : "disconnected"}`}></span>
-                        <p className="wallet-title">Wallet</p>
-                    </div>
-                    <p className="wallet-line">
-                        {walletState ? `Connected: ${truncateAddr(walletState)}` : "Not connected"}
-                    </p>
-                    <button type="button" className={btnClass("connect", "btn btn-connect")} onClick={onConnect} disabled={isBusy}>
-                        {walletState ? "Refresh Connection" : "Connect Freighter"}
+            {/* Info Bar */}
+            <div className="info-bar">
+                <div className="info-left">
+                    <button type="button" className={btnCls("connect", "connect-btn")} id="connectWallet" onClick={onConnect} disabled={isBusy}>
+                        {btnLoadingText("connect", "Connect Wallet")}
                     </button>
-                    {walletState && (
-                        <button
-                            type="button"
-                            className="btn btn-subtle"
-                            disabled={isBusy}
-                            onClick={() => setForm((prev) => ({ ...prev, owner: walletState }))}
-                        >
-                            Use Connected Address
-                        </button>
-                    )}
+                    <span className="wallet-text" id="walletState">
+                        <span className={`status-dot ${isConnected ? "connected" : "disconnected"}`}></span>
+                        {isConnected ? `${truncateAddress(walletKey)} - Connected` : "Not Connected"}
+                    </span>
                 </div>
-            </header>
+                <span className="case-count">Cases: {countValue}</span>
+            </div>
 
-            <section className="stats-grid" aria-label="Dashboard summary">
-                {dashboardStats.map((stat) => (
-                    <article key={stat.label} className="stat-card">
-                        <p className="stat-label">{stat.label}</p>
-                        <p className="stat-value">{stat.value}</p>
-                    </article>
-                ))}
-            </section>
+            {/* Tab Navigation */}
+            <div className="tab-nav">
+                <button className={`tab-btn ${activeTab === "file" ? "active" : ""}`} onClick={() => setActiveTab("file")}>File Complaint</button>
+                <button className={`tab-btn ${activeTab === "assign" ? "active" : ""}`} onClick={() => setActiveTab("assign")}>Assignment</button>
+                <button className={`tab-btn ${activeTab === "resolve" ? "active" : ""}`} onClick={() => setActiveTab("resolve")}>Resolution</button>
+                <button className={`tab-btn ${activeTab === "query" ? "active" : ""}`} onClick={() => setActiveTab("query")}>Query</button>
+            </div>
 
-            <section className={`notice notice-${notice.type}`}>
-                <p>{notice.message}</p>
-            </section>
+            {/* Form Container */}
+            <div className="form-container">
 
-            <div className="workspace-grid">
-                <section className="panel panel-main">
-                    <nav className="tab-nav" aria-label="Action groups">
-                        {tabs.map((t) => (
-                            <button
-                                key={t.key}
-                                type="button"
-                                className={`tab-btn${activeTab === t.key ? " active" : ""}`}
-                                onClick={() => setActiveTab(t.key)}
-                            >
-                                {t.label}
-                            </button>
-                        ))}
-                    </nav>
-
-                    {activeTab === "add" && (
-                        <section className="card">
-                            <div className="card-header">
-                                <h2>Add Product</h2>
-                                <p>Create a new product entry on-chain.</p>
-                            </div>
-                            <div className="form-grid cols-2">
-                                <div className="form-group">
-                                    <label htmlFor="entryId">Product ID</label>
-                                    <input id="entryId" name="id" value={form.id} onChange={setField} maxLength={32} />
-                                    <span className="helper">Contract key symbol, keep short and unique</span>
+                {/* Step 1: File Complaint */}
+                {activeTab === "file" && (
+                    <div className="step-section">
+                        <div className="step-header">
+                            <span className="step-number">1</span>
+                            <h2>File Complaint</h2>
+                        </div>
+                        <div className="step-body">
+                            <div className="form-row">
+                                <div className="official-field">
+                                    <label htmlFor="entryId">Complaint ID (Symbol, &lt;= 32 chars)</label>
+                                    <input id="entryId" name="id" value={form.id} onChange={setField} />
+                                    <span className="helper">Unique identifier, max 32 characters</span>
                                 </div>
-                                <div className="form-group">
-                                    <label htmlFor="owner">Owner Address</label>
-                                    <input id="owner" name="owner" value={form.owner} onChange={setField} placeholder="G..." />
-                                    <span className="helper">Stellar public key</span>
-                                </div>
-                                <div className="form-group">
-                                    <label htmlFor="name">Product Name</label>
-                                    <input id="name" name="name" value={form.name} onChange={setField} />
-                                </div>
-                                <div className="form-group">
-                                    <label htmlFor="sku">SKU</label>
-                                    <input id="sku" name="sku" value={form.sku} onChange={setField} />
-                                </div>
-                                <div className="form-group">
-                                    <label htmlFor="quantity">Quantity</label>
-                                    <input id="quantity" name="quantity" value={form.quantity} onChange={setField} type="number" min="0" />
-                                    <span className="helper">u32 value</span>
-                                </div>
-                                <div className="form-group">
-                                    <label htmlFor="unitPrice">Unit Price (stroops)</label>
-                                    <input id="unitPrice" name="unitPrice" value={form.unitPrice} onChange={setField} type="number" min="0" />
-                                    <span className="helper">i128 value</span>
-                                </div>
-                                <div className="form-group">
-                                    <label htmlFor="category">Category Symbol</label>
-                                    <input id="category" name="category" value={form.category} onChange={setField} />
+                                <div className="official-field">
+                                    <label htmlFor="reporter">Reporter Address</label>
+                                    <input id="reporter" name="reporter" value={form.reporter} onChange={setField} placeholder="G..." />
+                                    <span className="helper">Stellar public key starting with G...</span>
                                 </div>
                             </div>
-                            <div className="actions">
-                                <button type="button" className={btnClass("addProduct", "btn btn-primary")} onClick={onAddProduct} disabled={isBusy}>Add Product</button>
-                                <button type="button" className={btnClass("getProduct", "btn btn-outline")} onClick={onGetProduct} disabled={isBusy}>Get Product</button>
-                                <button type="button" className={btnClass("listProducts", "btn btn-outline")} onClick={onListProducts} disabled={isBusy}>List Products</button>
-                            </div>
-                        </section>
-                    )}
-
-                    {activeTab === "stock" && (
-                        <section className="card stock-card">
-                            <div className="card-header">
-                                <h2>Stock & Price Control</h2>
-                                <p>Owner-signed updates for inventory and pricing.</p>
-                            </div>
-                            <div className="form-grid cols-3">
-                                <div className="form-group">
-                                    <label htmlFor="quantityChange">Quantity Change</label>
-                                    <input id="quantityChange" name="quantityChange" value={form.quantityChange} onChange={setField} type="number" min="0" />
+                            <div className="form-row">
+                                <div className="official-field">
+                                    <label htmlFor="subject">Subject</label>
+                                    <input id="subject" name="subject" value={form.subject} onChange={setField} />
                                 </div>
-                                <div className="checkbox-row">
-                                    <input type="checkbox" id="isAddition" name="isAddition" checked={form.isAddition} onChange={setField} />
-                                    <span>{form.isAddition ? "Addition mode" : "Removal mode"}</span>
-                                </div>
-                                <div className="form-group">
-                                    <label htmlFor="newPrice">New Price (stroops)</label>
-                                    <input id="newPrice" name="newPrice" value={form.newPrice} onChange={setField} type="number" min="0" />
+                                <div className="official-field">
+                                    <label htmlFor="category">Category (Symbol)</label>
+                                    <input id="category" name="category" value={form.category} onChange={setField} placeholder="service, billing, safety..." />
                                 </div>
                             </div>
-                            <div className="actions">
-                                <button type="button" className={btnClass("updateStock", "btn btn-primary")} onClick={onUpdateStock} disabled={isBusy}>Update Stock</button>
-                                <button type="button" className={btnClass("updatePrice", "btn btn-outline")} onClick={onUpdatePrice} disabled={isBusy}>Update Price</button>
+                            <div className="form-row single">
+                                <div className="official-field">
+                                    <label htmlFor="description">Description</label>
+                                    <textarea id="description" name="description" rows="3" value={form.description} onChange={setField} />
+                                </div>
+                            </div>
+                            <div className="severity-row">
+                                <div className="official-field">
+                                    <label htmlFor="severity">Severity (1-5, where 5 is most severe)</label>
+                                    <input id="severity" name="severity" value={form.severity} onChange={setField} type="number" min="1" max="5" />
+                                </div>
+                                <span className={`severity-badge ${sev.cls}`}>{sev.text}</span>
+                            </div>
+                            <div className="step-actions">
+                                <button type="button" className={btnCls("file", "btn-official btn-file")} onClick={onFile} disabled={isBusy}>
+                                    {btnLoadingText("file", "File Complaint")}
+                                </button>
                                 <button
                                     type="button"
-                                    className={btnClass("discontinue", `btn btn-danger-outline${confirmAction === "discontinue" ? " btn-confirm-pulse" : ""}`)}
-                                    onClick={() => handleDestructive("discontinue", onDiscontinue)}
+                                    className={`${btnCls("escalate", "btn-official btn-escalate-action")} ${confirmAction === "escalate" ? "btn-confirm" : ""}`}
+                                    onClick={handleEscalate}
                                     disabled={isBusy}
                                 >
-                                    {confirmAction === "discontinue" ? "Click Again To Confirm" : "Discontinue Product"}
+                                    {confirmAction === "escalate" ? "Confirm Escalate?" : btnLoadingText("escalate", "Escalate")}
                                 </button>
                             </div>
-                        </section>
-                    )}
+                        </div>
+                    </div>
+                )}
 
-                    {activeTab === "queries" && (
-                        <section className="card">
-                            <div className="card-header">
-                                <h2>Read Queries</h2>
-                                <p>Inspect current state without writing on-chain.</p>
-                            </div>
-                            <div className="queries-grid">
-                                <div className="query-item">
-                                    <div className="form-group">
-                                        <label htmlFor="lowStockThreshold">Low Stock Threshold</label>
-                                        <input id="lowStockThreshold" name="lowStockThreshold" value={form.lowStockThreshold} onChange={setField} type="number" min="0" />
-                                    </div>
-                                    <button type="button" className={btnClass("getLowStock", "btn btn-outline")} onClick={onGetLowStock} disabled={isBusy}>Get Low Stock</button>
+                {/* Step 2: Assignment */}
+                {activeTab === "assign" && (
+                    <div className="step-section">
+                        <div className="step-header">
+                            <span className="step-number">2</span>
+                            <h2>Assignment</h2>
+                        </div>
+                        <div className="step-body">
+                            <div className="form-row">
+                                <div className="official-field">
+                                    <label htmlFor="admin">Admin Address (for assignment)</label>
+                                    <input id="admin" name="admin" value={form.admin} onChange={setField} placeholder="G..." />
+                                    <span className="helper">Stellar public key starting with G...</span>
                                 </div>
-                                <div className="query-item">
-                                    <p className="helper helper-strong">Total inventory value includes only non-discontinued products.</p>
-                                    <button type="button" className={btnClass("getTotalValue", "btn btn-outline")} onClick={onGetTotalValue} disabled={isBusy}>Get Total Value</button>
+                                <div className="official-field">
+                                    <label htmlFor="assignee">Assignee / Handler Address</label>
+                                    <input id="assignee" name="assignee" value={form.assignee} onChange={setField} placeholder="G..." />
+                                    <span className="helper">Stellar public key starting with G...</span>
                                 </div>
                             </div>
-                        </section>
+                            <div className="step-actions">
+                                <button type="button" className={btnCls("assign", "btn-official btn-assign")} onClick={onAssign} disabled={isBusy}>
+                                    {btnLoadingText("assign", "Assign Complaint")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* Step 3: Resolution */}
+                {activeTab === "resolve" && (
+                    <div className="step-section">
+                        <div className="step-header">
+                            <span className="step-number">3</span>
+                            <h2>Resolution</h2>
+                        </div>
+                        <div className="step-body">
+                            <div className="form-row single">
+                                <div className="official-field">
+                                    <label htmlFor="handler">Handler Address (for resolution)</label>
+                                    <input id="handler" name="handler" value={form.handler} onChange={setField} placeholder="G..." />
+                                    <span className="helper">Stellar public key starting with G...</span>
+                                </div>
+                            </div>
+                            <div className="form-row single">
+                                <div className="official-field">
+                                    <label htmlFor="resolutionNotes">Resolution Notes</label>
+                                    <textarea id="resolutionNotes" name="resolutionNotes" rows="3" value={form.resolutionNotes} onChange={setField} />
+                                </div>
+                            </div>
+                            <div className="step-actions">
+                                <button type="button" className={btnCls("resolve", "btn-official btn-resolve")} onClick={onResolve} disabled={isBusy}>
+                                    {btnLoadingText("resolve", "Resolve Complaint")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* Query Tab */}
+                {activeTab === "query" && (
+                    <div className="step-section">
+                        <div className="step-header">
+                            <span className="step-number">?</span>
+                            <h2>Query Complaints</h2>
+                        </div>
+                        <div className="step-body">
+                            <div className="step-actions" style={{ borderTop: "none", paddingTop: 0 }}>
+                                <button type="button" className={btnCls("get", "btn-official btn-ghost-official")} onClick={onGet} disabled={isBusy}>
+                                    {btnLoadingText("get", "Get Complaint")}
+                                </button>
+                                <button type="button" className={btnCls("list", "btn-official btn-ghost-official")} onClick={onList} disabled={isBusy}>
+                                    {btnLoadingText("list", "List All")}
+                                </button>
+                                <button type="button" className={btnCls("count", "btn-official btn-ghost-official")} onClick={onCount} disabled={isBusy}>
+                                    {btnLoadingText("count", "Get Count")}
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* Case Log */}
+                <div className={`case-log ${outputClass()}`}>
+                    <div className="log-header">
+                        <span className="step-number">4</span>
+                        Case Log
+                    </div>
+                    {output === "Ready." ? (
+                        <div className="empty-state">
+                            <div className="empty-icon">&#9678;</div>
+                            <p>Connect your wallet and perform an action to see results here.</p>
+                        </div>
+                    ) : (
+                        <pre id="output">{output}</pre>
                     )}
-                </section>
-
-                <aside className="panel panel-side">
-                    <section className="output-terminal">
-                        <div className="terminal-bar">
-                            <span className="terminal-dot red"></span>
-                            <span className="terminal-dot yellow"></span>
-                            <span className="terminal-dot green"></span>
-                            <span className="terminal-title">latest-result.json</span>
-                        </div>
-                        <div className={`terminal-body output-${status}`}>
-                            {output === "Ready." ? (
-                                <p className="empty-state">Run any action to see decoded results here.</p>
-                            ) : (
-                                <pre id="output">{output}</pre>
-                            )}
-                        </div>
-                    </section>
-
-                    <section className="activity-card">
-                        <div className="card-header card-header-compact">
-                            <h2>Recent Activity</h2>
-                        </div>
-                        {history.length === 0 ? (
-                            <p className="empty-state">No actions yet.</p>
-                        ) : (
-                            <ul className="history-list">
-                                {history.map((entry, index) => (
-                                    <li key={`${entry.action}-${entry.time}-${index}`} className="history-item">
-                                        <span className={`history-pill ${entry.state}`}>{entry.state}</span>
-                                        <span className="history-action">{entry.action}</span>
-                                        <span className="history-time">{entry.time}</span>
-                                    </li>
-                                ))}
-                            </ul>
-                        )}
-                    </section>
-                </aside>
+                </div>
             </div>
         </main>
     );
